@@ -2852,7 +2852,8 @@ final class SwitcherController: SwitcherViewDelegate {
         let focused = WindowMRUTracker.focusedWindowID(pid: pid, within: Self.currentWindowBudget)
         let current = focused != 0 ? focused : top
         let rankBefore = traceRank(current)
-        let outcome = windowMRU.noteFocus(pid: pid, wid: current, isFrontmost: true)
+        // Nothing is undone here: the window found may be a sheet over the one the tracker has.
+        let outcome = windowMRU.noteFocus(pid: pid, wid: current, isFrontmost: true, isStandard: false)
         Trace.log("sync(\(source)): \(outcome == .unchanged ? "agrees after asking" : "MISSED FOCUS") front=\(pid) \(name) "
             + "orderFront=\(tracked) stackingTop=\(top) axFocused=\(focused) catalogued=\(catalogued.contains(current)) "
             + "rank \(rankBefore)->\(traceRank(current)) \(outcome)")
@@ -2887,8 +2888,10 @@ final class SwitcherController: SwitcherViewDelegate {
             guard let self, serial == self.tracedCommits else { return }
             let front = NSWorkspace.shared.frontmostApplication
             let top = front.flatMap { Activator.onscreenWindowIDs(pid: $0.pid).first } ?? 0
-            let landed = front?.pid == pid && (wid == 0 || top == wid)
-            Trace.log("landed \(landed ? "ok" : "ELSEWHERE") want=\(pid):\(wid) got=\(front?.pid ?? 0):\(top) \(front?.localizedName ?? "")")
+            // A top window the catalog has no row for is a sheet or dialog of the window asked for.
+            let isRow = self.cache.entries[pid]?.windows.contains { $0.cgWindowID == top } ?? false
+            let verdict = front?.pid != pid ? "ELSEWHERE" : wid == 0 || top == wid ? "ok" : isRow ? "ELSEWHERE" : "ok (child window)"
+            Trace.log("landed \(verdict) want=\(pid):\(wid) got=\(front?.pid ?? 0):\(top) \(front?.localizedName ?? "")")
         }
     }
 
@@ -3385,7 +3388,7 @@ final class SwitcherController: SwitcherViewDelegate {
                 // (`.idle`): the commit already bumped its target, and a late
                 // stale anchor must not outrank it.
                 if wid != 0, self.phase != .idle {
-                    self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: true)
+                    self.windowMRU.bump(pid: pid, wid: wid)
                     self.recaptureLeavingWindow(wid)
                 }
                 // `.primed` only: reveal() consumes + nils this and flips to
@@ -3489,7 +3492,7 @@ final class SwitcherController: SwitcherViewDelegate {
                     // Same MRU self-heal as the primed prefetch (#85) — this
                     // branch serves gesture/scoped opens, which skip it.
                     if wid != 0, self.phase != .idle {
-                        self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: true)
+                        self.windowMRU.bump(pid: pid, wid: wid)
                         self.recaptureLeavingWindow(wid)
                     }
                     // Ahead of the window-capture guard on purpose: which display
@@ -4074,7 +4077,8 @@ final class SwitcherController: SwitcherViewDelegate {
             && BrowserTabs.Family.from(bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) != nil
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let info = isBrowser ? BrowserTabFocusObserver.focusedWindowInfo(pid: pid) : nil
-            let wid = info?.wid ?? WindowMRUTracker.focusedWindowID(pid: pid)
+            let focused = info.map { (wid: $0.wid, isStandard: $0.isStandard) } ?? WindowMRUTracker.focusedWindow(pid: pid)
+            let wid = focused.wid
             DispatchQueue.main.async {
                 guard let self else { return }
                 let isCurrent = !self.didShutdown && self.focusSyncTokens[pid] == token
@@ -4086,9 +4090,11 @@ final class SwitcherController: SwitcherViewDelegate {
                     let isOwnPanel = pid == getpid() && Int(wid) == self.panel.windowNumber
                     let rankBefore = self.traceRank(wid)
                     let outcome = mayBump && !isOwnPanel
-                        ? self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: isFrontmost) : .unchanged
+                        ? self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: isFrontmost, isStandard: focused.isStandard)
+                        : .unchanged
                     if !isOwnPanel, outcome != .unchanged || wid == 0 {
-                        Trace.log("focus pid=\(pid) wid=\(wid) rank \(rankBefore)->\(self.traceRank(wid)) attempt=\(attempt) frontmost=\(isFrontmost) \(outcome)")
+                        Trace.log("focus pid=\(pid) wid=\(wid) rank \(rankBefore)->\(self.traceRank(wid)) attempt=\(attempt) "
+                            + "frontmost=\(isFrontmost) std=\(focused.isStandard) \(outcome)")
                     }
                     self.focusResolveRetries.removeValue(forKey: pid)?.cancel()
                     if let delay = FocusResolveRetry.delay(afterAttempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost) {
