@@ -290,12 +290,17 @@ enum Activator {
 
     /// The app's on-screen windows, front to back, from one `.optionOnScreenOnly` copy;
     /// `snapshotCGWindowMap().zOrder` holds the same order but also copies `.optionAll`.
-    private static func onscreenWindowIDs(pid: pid_t) -> [CGWindowID] {
+    static func onscreenWindowIDs(pid: pid_t) -> [CGWindowID] {
+        onscreenWindows().filter { $0.pid == pid }.map(\.wid)
+    }
+
+    /// Every app's on-screen windows, front to back: the WindowServer's stacking order.
+    static func onscreenWindows() -> [(pid: pid_t, wid: CGWindowID)] {
         guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                        kCGNullWindowID) as? [NSDictionary] else { return [] }
-        var ids: [CGWindowID] = []
+        var windows: [(pid: pid_t, wid: CGWindowID)] = []
         for entry in entries {
-            guard (entry[kCGWindowOwnerPID as String] as? pid_t) == pid,
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
                   let number = entry[kCGWindowNumber as String] as? Int,
                   let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: boundsDict),
@@ -303,9 +308,9 @@ enum Activator {
                       layer: (entry[kCGWindowLayer as String] as? Int) ?? 0,
                       alpha: (entry[kCGWindowAlpha as String] as? Double) ?? 1,
                       width: rect.width, height: rect.height) == .normal else { continue }
-            ids.append(CGWindowID(number))
+            windows.append((pid, CGWindowID(number)))
         }
-        return ids
+        return windows
     }
 
     private static func appWindows(pid: pid_t) -> [AXUIElement] {

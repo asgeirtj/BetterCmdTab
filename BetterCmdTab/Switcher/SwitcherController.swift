@@ -602,9 +602,12 @@ final class SwitcherController: SwitcherViewDelegate {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.pid
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let pid = app?.pid
+            let name = app?.localizedName ?? ""
             MainActor.assumeIsolated {
                 guard let self else { return }
+                Trace.log("activated pid=\(pid ?? 0) \(name) phase=\(self.phase)")
                 if let pid, pid != selfPid {
                     self.mru.bump(pid)
                     self.handleFocusChange(pid: pid)
@@ -711,6 +714,10 @@ final class SwitcherController: SwitcherViewDelegate {
         mru.start()
         windowMRU.start()
         cache.start(mru: mru)
+        let stacking = Activator.onscreenWindows()
+        windowMRU.seed(frontToBack: stacking)
+        mru.seed(frontToBack: stacking.map(\.pid))
+        Trace.log("start: seeded \(stacking.count) windows from the stacking order")
         // Focus changes don't change any app's window set, so the cache routes
         // them here instead of paying a full per-pid AX re-scan: just nudge the
         // per-app window-MRU so the next reveal orders windows correctly.
@@ -1032,6 +1039,7 @@ final class SwitcherController: SwitcherViewDelegate {
             advance(by: delta, wrap: true)
         case .idle:
             mru.syncFrontmost()
+            syncCurrentWindow("gesture")
             primedApps = AppCatalog.fastAppList(orderedBy: mru.order, regularApps: cache.regularApps(), windowedPids: cache.windowedPids())
             // No empty-list bail: with every app filtered out (e.g. a lone
             // windowless Finder under its when-no-windows exception, #112)
@@ -1064,6 +1072,7 @@ final class SwitcherController: SwitcherViewDelegate {
     /// between the two most recent apps exactly like double-tapping ⌘Tab.
     private func quickSwitchToPreviousApp() {
         mru.syncFrontmost()
+        syncCurrentWindow("swipe")
         // order[0] is the current frontmost; order[1] is the previous app.
         guard mru.order.count >= 2 else { return }
         // Warm cache ONLY — a swipe must never trigger a synchronous
@@ -2203,6 +2212,7 @@ final class SwitcherController: SwitcherViewDelegate {
         scopedHoldModifierMask = trigger.modifier
         resolveActiveOptions(for: .scoped(id))
         mru.syncFrontmost()
+        syncCurrentWindow("scoped")
         let selfPid = getpid()
         // The frontmost app at trigger time (we're accessory, so it's the user's
         // real app) — needed for the current-app scope.
@@ -2470,6 +2480,8 @@ final class SwitcherController: SwitcherViewDelegate {
     }
 
     private func handle(_ event: HotkeyTap.Event) {
+        let eventName = "\(event)"
+        if !eventName.hasPrefix("panelMouse") { Trace.log("event \(eventName) phase=\(phase)") }
         noteSteeringActivity(for: event)
         switch event {
         case .nextApp:
@@ -2788,6 +2800,7 @@ final class SwitcherController: SwitcherViewDelegate {
             let selfPid = getpid()
             guard let front = NSWorkspace.shared.frontmostApplication,
                   front.pid != selfPid else { return }
+            syncCurrentWindow("windows")
             // Promote the truly-current window of the front app to MRU[0]
             // before reveal() freezes the snapshot. Catches manual clicks the
             // user made between Cmd+` chords that our own activations did not
@@ -2809,6 +2822,65 @@ final class SwitcherController: SwitcherViewDelegate {
             windowsOnlyPrimedDelta += delta
         case .visible:
             advanceLinearVisible(by: delta, wrap: true)
+        }
+    }
+
+    /// Puts the frontmost app's current window at the front of the window MRU before a
+    /// session reads it. The session steps from the frontmost app's newest row, so a
+    /// focus change the tracker never saw (no observer yet, a dropped notification, a
+    /// resolve that timed out) makes it step from a window the user already left.
+    /// The WindowServer's stacking order is read here, synchronously; when it names
+    /// another window than the tracker, the app's own answer decides, waited for briefly.
+    private func syncCurrentWindow(_ source: StaticString) {
+        guard let front = NSWorkspace.shared.frontmostApplication, front.pid != getpid() else {
+            Trace.log("sync(\(source)): no frontmost app besides this one")
+            return
+        }
+        let pid = front.pid
+        let name = front.localizedName ?? ""
+        let catalogued = Set(cache.entries[pid]?.windows.map(\.cgWindowID) ?? [])
+        let onscreen = Activator.onscreenWindowIDs(pid: pid)
+        guard let top = onscreen.first(where: catalogued.contains) ?? onscreen.first else {
+            Trace.log("sync(\(source)): front=\(pid) \(name) has no window on screen, tracked=\(windowMRU.front(of: pid) ?? 0)")
+            return
+        }
+        let tracked = windowMRU.front(of: pid) ?? 0
+        guard tracked != top else {
+            Trace.log("sync(\(source)): front=\(pid) \(name) wid=\(top) rank=\(traceRank(top)) agrees")
+            return
+        }
+        let focused = WindowMRUTracker.focusedWindowID(pid: pid, within: Self.currentWindowBudget)
+        let current = focused != 0 ? focused : top
+        Trace.log("sync(\(source)): MISSED FOCUS front=\(pid) \(name) tracked=\(tracked) stackingTop=\(top) "
+            + "axFocused=\(focused) catalogued=\(catalogued.contains(top)) rankBefore=\(traceRank(current)) -> \(current)")
+        if current != tracked { windowMRU.bump(pid: pid, wid: current) }
+        // A window the catalog has no row for yet cannot be stepped from; list it for the next session.
+        if !catalogued.contains(current) { cache.bumpApps(pids: [pid]) }
+    }
+
+    /// How long a session start waits for the frontmost app to name its focused
+    /// window when the tracker and the stacking order disagree. Apps answer in about
+    /// 1 ms; past this the stacking order's answer is used.
+    private static let currentWindowBudget: TimeInterval = 0.03
+
+    private func traceRank(_ wid: CGWindowID) -> String {
+        windowMRU.rank(of: wid).map(String.init) ?? "-"
+    }
+
+    private func traceRow(_ row: SwitcherRow) -> String {
+        "\(row.pid ?? 0):\(row.cgWindowID):r\(traceRank(row.cgWindowID)):\(row.appName.prefix(14))|\(row.windowTitle.prefix(22))"
+    }
+
+    /// Logs the committed row, then what the WindowServer shows once the switch settled.
+    private func traceCommit(_ row: SwitcherRow, path: StaticString) {
+        let pid = row.pid ?? 0
+        let wid = row.cgWindowID
+        Trace.log("commit(\(path)) -> \(traceRow(row))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            let front = NSWorkspace.shared.frontmostApplication
+            let top = front.flatMap { Activator.onscreenWindowIDs(pid: $0.pid).first } ?? 0
+            let landed = front?.pid == pid && (wid == 0 || top == wid)
+            Trace.log("landed \(landed ? "ok" : "ELSEWHERE") want=\(pid):\(wid) got=\(front?.pid ?? 0):\(top) \(front?.localizedName ?? "")")
         }
     }
 
@@ -2848,6 +2920,7 @@ final class SwitcherController: SwitcherViewDelegate {
         switch phase {
         case .idle:
             mru.syncFrontmost()
+            syncCurrentWindow("apps")
             resolveActiveOptions(for: .switchApps)
             primedApps = primedAppList()
             // No empty-list bail: with every app filtered out (e.g. a lone
@@ -3303,6 +3376,7 @@ final class SwitcherController: SwitcherViewDelegate {
                 // the reveal path nothing. Skipped once the session is over
                 // (`.idle`): the commit already bumped its target, and a late
                 // stale anchor must not outrank it.
+                Trace.log("prefetch landed pid=\(pid) wid=\(wid) rankBefore=\(self.traceRank(wid)) phase=\(self.phase)")
                 if wid != 0, self.phase != .idle {
                     self.windowMRU.bump(pid: pid, wid: wid)
                     self.recaptureLeavingWindow(wid)
@@ -3564,6 +3638,8 @@ final class SwitcherController: SwitcherViewDelegate {
         // "No open windows" empty state instead of flashing away (#31). This
         // also covers a scoped open whose filter matches nothing.
 
+        Trace.log("reveal index=\(index) step=\(primedStepDelta) mruFront=\(mru.order.first ?? 0) rows=\(rows.count): "
+            + rows.prefix(6).map(traceRow).joined(separator: "  "))
         placeHandoffRow()
         syncActiveQuickJumpLetters()
         let sessionScreen = resolveSessionScreen()
@@ -3999,6 +4075,7 @@ final class SwitcherController: SwitcherViewDelegate {
                     self.focusSyncTokens.removeValue(forKey: pid)
                     let isFrontmost = NSWorkspace.shared.frontmostApplication?.pid == pid
                     let mayBump = FocusResolveRetry.mayBump(attempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost)
+                    Trace.log("focus pid=\(pid) wid=\(wid) rankBefore=\(self.traceRank(wid)) attempt=\(attempt) frontmost=\(isFrontmost) bump=\(mayBump)")
                     if mayBump { self.windowMRU.bump(pid: pid, wid: wid) }
                     self.focusResolveRetries.removeValue(forKey: pid)?.cancel()
                     if let delay = FocusResolveRetry.delay(afterAttempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost) {
@@ -4737,6 +4814,13 @@ final class SwitcherController: SwitcherViewDelegate {
     }
 
     private func commit() {
+        // A release that reaches an already-closed session must not run the teardown
+        // again: it would order the panel out ahead of the first commit's focus writes.
+        guard phase != .idle else {
+            Trace.log("commit ignored: no open session")
+            return
+        }
+        Trace.log("commit phase=\(phase) index=\(index) rows=\(rows.count) tabDrill=\(tabDrillActive)")
         // Drilled-in commits go through the tab activation path instead of
         // activating the parent window.
         if tabDrillActive {
@@ -4762,6 +4846,7 @@ final class SwitcherController: SwitcherViewDelegate {
         switch currentPhase {
         case .visible:
             if rows.indices.contains(index) {
+                traceCommit(rows[index], path: "visible")
                 // `activation(for:)` handles the browser-tab vs. window split and
                 // bumps the app / window / tab MRU trackers.
                 pendingActivation = activation(for: rows[index], selectTab: true, instantSpace: instantSpace, completion: finishDismiss)
@@ -4769,6 +4854,7 @@ final class SwitcherController: SwitcherViewDelegate {
         case .primed:
             if windowsOnlyMode, let pid = windowsOnlyPid {
                 if let row = pickWindowsOnlyTarget(pid: pid, delta: windowsOnlyPrimedDelta) {
+                    traceCommit(row, path: "primed windows")
                     if let p = row.pid { mru.bump(p) }
                     bumpWindowMRUIfPossible(for: row)
                     pendingActivation = { Activator.activate(row, instantSpace: instantSpace, completion: finishDismiss) }
@@ -4784,12 +4870,14 @@ final class SwitcherController: SwitcherViewDelegate {
                 // Tab-level fast tap-release: activate the tab/window the visible
                 // switcher would have selected, stepped by unified tab recency, so a
                 // quick ⌘⇥ returns to the previous *tab* exactly like the panel.
+                traceCommit(row, path: "primed tabs")
                 pendingActivation = activation(for: row, selectTab: true, instantSpace: instantSpace, completion: finishDismiss)
             } else if effective.sortOrder == .mruWindows,
                       let row = primedWindowMRUTargetRow() {
                 // Window-level fast tap-release: activate the window the visible
                 // switcher would have selected (stepped by recency, not by app),
                 // so a quick ⌘⇥ toggles windows exactly like the panel would.
+                traceCommit(row, path: "primed recency")
                 if let p = row.pid { mru.bump(p) }
                 bumpWindowMRUIfPossible(for: row)
                 pendingActivation = { Activator.activate(row, instantSpace: instantSpace, completion: finishDismiss) }
@@ -4807,6 +4895,7 @@ final class SwitcherController: SwitcherViewDelegate {
                     // remapped onto apps still represented by scoped rows, so a
                     // tap can't fall back to an app on another Space.
                     // A browser tab switches only with tab drill-in on; otherwise its window is raised.
+                    traceCommit(row, path: "primed app")
                     pendingActivation = activation(for: row, selectTab: Preferences.shared.tabDrillEnabled,
                                                    instantSpace: instantSpace, completion: finishDismiss)
                 } else if scope == .allSpaces || !cache.hasCompletedFullScan,
@@ -4818,6 +4907,7 @@ final class SwitcherController: SwitcherViewDelegate {
                     // first seconds). A narrowed scope with a scanned cache and
                     // no eligible app stays a no-op.
                     let app = primedApps[primedIndex]
+                    Trace.log("commit(primed app, no row) -> \(app.pid) \(app.localizedName ?? "")")
                     mru.bump(app.pid)
                     pendingActivation = { Activator.activateApp(app, completion: finishDismiss) }
                 }

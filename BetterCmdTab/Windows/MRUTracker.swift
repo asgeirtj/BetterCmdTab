@@ -62,6 +62,16 @@ final class MRUTracker {
         }
     }
 
+    /// Orders the apps that own on-screen windows by the stacking order, front to
+    /// back, ahead of the launch-ordered rest. For a tracker that just started.
+    func seed(frontToBack pids: [pid_t]) {
+        var seen = Set<pid_t>()
+        let unique = pids.filter { seen.insert($0).inserted && order.contains($0) }
+        let front = order.first
+        for pid in unique.reversed() { bump(pid) }
+        if let front { bump(front) }
+    }
+
     func syncFrontmost() {
         let selfPid = getpid()
         guard let front = NSWorkspace.shared.frontmostApplication?.pid,

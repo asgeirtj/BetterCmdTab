@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import os
 
 /// Per-app most-recently-used ordering of window CGWindowIDs.
 ///
@@ -73,6 +74,34 @@ final class WindowMRUTracker {
         globalOrder.removeAll { $0 == wid }
         globalOrder.insert(wid, at: 0)
         if globalOrder.count > globalCap { globalOrder.removeLast(globalOrder.count - globalCap) }
+    }
+
+    /// The app's most recently used window, as far as the tracker saw.
+    func front(of pid: pid_t) -> CGWindowID? { order[pid]?.first }
+
+    /// Position of `wid` in the flat recency order; nil when it never took focus here.
+    func rank(of wid: CGWindowID) -> Int? { wid == 0 ? nil : globalOrder.firstIndex(of: wid) }
+
+    /// Starting order for a tracker that has seen nothing yet: the WindowServer's
+    /// stacking order, front to back. Without it every window is unranked after a
+    /// launch and lists in pid order until it takes focus once.
+    func seed(frontToBack windows: [(pid: pid_t, wid: CGWindowID)]) {
+        guard globalOrder.isEmpty else { return }
+        for window in windows.reversed() { bump(pid: window.pid, wid: window.wid) }
+    }
+
+    /// `focusedWindowID(pid:)`, waited for at most `budget` seconds on the calling
+    /// thread. 0 when the app has not answered by then.
+    nonisolated static func focusedWindowID(pid: pid_t, within budget: TimeInterval) -> CGWindowID {
+        let result = OSAllocatedUnfairLock<CGWindowID>(initialState: 0)
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            let wid = focusedWindowID(pid: pid)
+            result.withLock { $0 = wid }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + budget)
+        return result.withLock { $0 }
     }
 
     /// Resolve the pid's focused-window CGWindowID via a blocking AX query.
