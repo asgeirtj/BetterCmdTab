@@ -239,9 +239,20 @@ struct WindowMRUTrackerObservedFocusTests {
         // showing 11 and opens 12.
         tracker.bump(pid: 5, wid: 50)
         #expect(tracker.noteFocus(pid: 2, wid: 20, isFrontmost: true, now: 100) == .front)
-        #expect(tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 101.2) == .frontAfterTransit(20))
+        #expect(tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 101.2) == .front)
         #expect(tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 102.6) == .frontAfterTransit(11))
-        #expect(order(tracker, [10, 11, 12, 20, 50]) == [12, 50, 20, 10, 11])
+        #expect(order(tracker, [10, 11, 12, 20, 50]) == [12, 20, 50, 10, 11])
+    }
+
+    @Test("an app that comes back showing its last window, then a new one, leaves the app used since next")
+    func returningAppShowsLastWindowFirst() {
+        let tracker = seeded()
+        // 10 in use, then 20 picked in the switcher. App 1 comes forward: 10 for 0.6 s, then new 12.
+        tracker.bump(pid: 1, wid: 10)
+        tracker.bump(pid: 2, wid: 20)
+        #expect(tracker.noteFocus(pid: 1, wid: 10, isFrontmost: true, now: 100) == .front)
+        #expect(tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 100.6) == .frontAfterTransit(10))
+        #expect(order(tracker, [10, 11, 12, 20]) == [12, 20, 10, 11])
     }
 
     @Test("a window used longer than the transit window keeps its place")
@@ -258,6 +269,16 @@ struct WindowMRUTrackerObservedFocusTests {
         tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
         #expect(tracker.noteFocus(pid: 2, wid: 20, isFrontmost: true, now: 100.5) == .front)
         #expect(order(tracker, [10, 11, 20]) == [20, 11, 10])
+    }
+
+    @Test("a window returned to after a glance is in use, not passing through")
+    func returnAfterGlanceIsUse() {
+        let tracker = seeded()
+        // From 20: a glance at 30, back to 20, then on to 10, all within the transit window.
+        tracker.noteFocus(pid: 3, wid: 30, isFrontmost: true, now: 100)
+        #expect(tracker.noteFocus(pid: 2, wid: 20, isFrontmost: true, now: 100.5) == .front)
+        #expect(tracker.noteFocus(pid: 1, wid: 10, isFrontmost: true, now: 101) == .front)
+        #expect(order(tracker, [10, 11, 20, 30]) == [10, 20, 30, 11])
     }
 
     @Test("a window picked in the switcher is never passed through")

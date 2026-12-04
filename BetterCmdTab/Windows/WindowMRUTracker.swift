@@ -48,6 +48,7 @@ final class WindowMRUTracker {
                     let deadSet = Set(dead)
                     self.globalOrder.removeAll { deadSet.contains($0) }
                 }
+                if self.transit?.pid == pid { self.transit = nil }
             }
         }
     }
@@ -73,9 +74,10 @@ final class WindowMRUTracker {
     }
 
     /// The window that leads the flat order because it took focus on its own, not
-    /// because it was picked in the switcher: when it took the lead, and the position
-    /// it held before (nil for a window that had none).
-    private var transit: (wid: CGWindowID, at: TimeInterval, previousIndex: Int?)?
+    /// because it was picked in the switcher: when it took the lead, the position it
+    /// held before (nil for a window that had none), and whether it was the window
+    /// right behind the leader, the one the user came from.
+    private var transit: (pid: pid_t, wid: CGWindowID, at: TimeInterval, previousIndex: Int?, isReturn: Bool)?
     /// A window that led for less than this before another one took focus was passed
     /// through, not used: the last window an app shows while it comes forward, an app
     /// that launched or took over when a window closed, a dialog that opened and closed.
@@ -112,22 +114,28 @@ final class WindowMRUTracker {
             promoteWithinApp(pid: pid, wid: wid)
             return .unchanged
         }
-        let passedThrough = undoPassedThroughWindow(replacedBy: wid, now: now)
+        // Back to the window used before the leader: the one glanced at stays the next switch.
+        let isReturn = globalOrder.count > 1 && globalOrder[1] == wid
+        let passedThrough = isReturn ? nil : undoPassedThroughWindow(replacedBy: pid, now: now)
         let previousIndex = globalOrder.firstIndex(of: wid)
         promoteWithinApp(pid: pid, wid: wid)
         promoteGlobally(wid)
-        transit = (wid, now, previousIndex)
+        transit = (pid, wid, now, previousIndex, isReturn)
         return passedThrough.map(FocusOutcome.frontAfterTransit) ?? .front
     }
 
-    /// Undoes the leading window's promotion when `wid` takes focus within
+    /// Undoes the leading window's promotion when a window of `pid` takes focus within
     /// `transitWindow`: it goes back to the position it held, so the next quick switch
     /// returns to the window the user came from. A window that had no position goes
-    /// right behind that one. Its place among its app's windows stays. Going back to
-    /// the window used before changes nothing: the one glanced at is the next switch.
-    private func undoPassedThroughWindow(replacedBy wid: CGWindowID, now: TimeInterval) -> CGWindowID? {
+    /// right behind that one. Its place among its app's windows stays.
+    ///
+    /// A leader the user returned to is undone only by a window of its own app: an app
+    /// that comes forward shows its last window before the one the user is after. Moving
+    /// on to another app leaves it ahead of the window glanced at before the return.
+    private func undoPassedThroughWindow(replacedBy pid: pid_t, now: TimeInterval) -> CGWindowID? {
         guard let transit, now - transit.at < Self.transitWindow,
-              globalOrder.count > 1, globalOrder[0] == transit.wid, globalOrder[1] != wid else { return nil }
+              globalOrder.count > 1, globalOrder[0] == transit.wid,
+              transit.pid == pid || !transit.isReturn else { return nil }
         globalOrder.removeFirst()
         globalOrder.insert(transit.wid, at: min(transit.previousIndex ?? 1, globalOrder.count))
         return transit.wid
