@@ -184,3 +184,124 @@ struct WindowMRUTrackerTests {
         #expect(sorted.map(\.cgWindowID) == [10, 20])
     }
 }
+
+/// Focus the tracker observes (`noteFocus`) against windows picked in the switcher (`bump`).
+@MainActor
+@Suite("WindowMRUTracker observed focus")
+struct WindowMRUTrackerObservedFocusTests {
+
+    private func order(_ tracker: WindowMRUTracker, _ wids: [CGWindowID]) -> [CGWindowID] {
+        wids.sorted { (tracker.rank(of: $0) ?? .max) < (tracker.rank(of: $1) ?? .max) }
+    }
+
+    /// App 1 owns 10 and 11, app 2 owns 20: used in the order 11, 10, 20.
+    private func seeded() -> WindowMRUTracker {
+        let tracker = WindowMRUTracker()
+        tracker.bump(pid: 1, wid: 11)
+        tracker.bump(pid: 1, wid: 10)
+        tracker.bump(pid: 2, wid: 20)
+        return tracker
+    }
+
+    @Test("a window passed through while its app comes forward returns to its slot")
+    func passedThroughWindowReturns() {
+        let tracker = seeded()
+        // App 1 comes forward showing 11, and its new window 12 takes over 0.7 s later.
+        #expect(tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100) == .front)
+        #expect(tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 100.7) == .frontAfterTransit(11))
+        // The app used before, 20, is next, not the window that flashed by.
+        #expect(order(tracker, [10, 11, 12, 20]) == [12, 20, 10, 11])
+        // Among the app's own windows 11 is still the previous one.
+        #expect(tracker.front(of: 1) == 12)
+    }
+
+    @Test("a window used longer than the transit window keeps its place")
+    func usedWindowStays() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
+        #expect(tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 100 + WindowMRUTracker.transitWindow) == .front)
+        #expect(order(tracker, [10, 11, 12, 20]) == [12, 11, 20, 10])
+    }
+
+    @Test("a window of another app does not send the leading window back")
+    func otherAppLeavesItAlone() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
+        #expect(tracker.noteFocus(pid: 2, wid: 20, isFrontmost: true, now: 100.5) == .front)
+        #expect(order(tracker, [10, 11, 20]) == [20, 11, 10])
+    }
+
+    @Test("a window picked in the switcher is never sent back")
+    func pickedWindowStays() {
+        let tracker = seeded()
+        tracker.bump(pid: 1, wid: 11)
+        #expect(tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 100) == .front)
+        #expect(order(tracker, [10, 11, 12, 20]) == [12, 11, 20, 10])
+    }
+
+    @Test("picking a window sends back the one passed through on the way")
+    func pickAfterTransit() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true)
+        tracker.bump(pid: 1, wid: 10)
+        #expect(order(tracker, [10, 11, 20]) == [10, 20, 11])
+    }
+
+    @Test("a never-ranked window passed through goes back to unranked")
+    func unrankedTransitStaysUnranked() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 13, isFrontmost: true, now: 100)
+        tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 100.3)
+        #expect(tracker.rank(of: 13) == nil)
+        #expect(tracker.rank(of: 12) == 0)
+    }
+
+    @Test("the same window focused again does not restart its transit window")
+    func repeatedFocusKeepsFirstTime() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
+        #expect(tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 101.9) == .unchanged)
+        #expect(tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 102.5) == .front)
+        #expect(order(tracker, [11, 12, 20]) == [12, 11, 20])
+    }
+
+    @Test("a focus change in an app that is not frontmost stays behind windows used since")
+    func backgroundFocusTakesAppSlot() {
+        let tracker = seeded()
+        // Order 20, 10, 11. App 1's window 11 takes focus while app 2 is frontmost.
+        #expect(tracker.noteFocus(pid: 1, wid: 11, isFrontmost: false) == .appSlot)
+        #expect(order(tracker, [10, 11, 20]) == [20, 11, 10])
+        #expect(tracker.front(of: 1) == 11)
+    }
+
+    @Test("a new window of a background app joins its app's slot")
+    func backgroundNewWindow() {
+        let tracker = seeded()
+        #expect(tracker.noteFocus(pid: 1, wid: 12, isFrontmost: false) == .appSlot)
+        #expect(order(tracker, [10, 11, 12, 20]) == [20, 12, 10, 11])
+    }
+
+    @Test("a background window of an app with no ranked window stays unranked")
+    func backgroundWindowOfUnknownApp() {
+        let tracker = seeded()
+        #expect(tracker.noteFocus(pid: 3, wid: 30, isFrontmost: false) == .unchanged)
+        #expect(tracker.rank(of: 30) == nil)
+        #expect(tracker.front(of: 3) == 30)
+    }
+
+    @Test("a background window already ahead of its app's windows does not move")
+    func backgroundWindowAlreadyAhead() {
+        let tracker = seeded()
+        #expect(tracker.noteFocus(pid: 1, wid: 10, isFrontmost: false) == .unchanged)
+        #expect(order(tracker, [10, 11, 20]) == [20, 10, 11])
+    }
+
+    @Test("seeding ranks the stacking order front to back")
+    func seedFollowsStackingOrder() {
+        let tracker = WindowMRUTracker()
+        tracker.seed(frontToBack: [(pid: 1, wid: 10), (pid: 2, wid: 20), (pid: 1, wid: 11)])
+        #expect(order(tracker, [11, 20, 10]) == [10, 20, 11])
+        tracker.seed(frontToBack: [(pid: 2, wid: 21)])
+        #expect(tracker.rank(of: 21) == nil)
+    }
+}

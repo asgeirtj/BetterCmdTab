@@ -48,6 +48,7 @@ final class WindowMRUTracker {
                     let deadSet = Set(dead)
                     self.globalOrder.removeAll { deadSet.contains($0) }
                 }
+                if self.transit?.pid == pid { self.transit = nil }
             }
         }
     }
@@ -63,14 +64,85 @@ final class WindowMRUTracker {
         tearDownOnMainActor { stop() }
     }
 
+    /// A window the user picked in the switcher: most recent in its app and overall.
     func bump(pid: pid_t, wid: CGWindowID) {
         guard wid != 0 else { return }
+        returnPassedThroughWindow(replacedBy: wid, of: pid, now: ProcessInfo.processInfo.systemUptime)
+        promoteWithinApp(pid: pid, wid: wid)
+        promoteGlobally(wid)
+        transit = nil
+    }
+
+    /// A window that took focus without being picked in the switcher and still leads
+    /// the flat order, with the slot it came from.
+    private var transit: (pid: pid_t, wid: CGWindowID, at: TimeInterval, previousIndex: Int?)?
+    /// A window that led for less than this before another window of its app took
+    /// over was passed through, not used. An app that comes forward shows its last
+    /// window first; a new window, or the one the user was after, follows within a second.
+    static let transitWindow: TimeInterval = 2
+
+    enum FocusOutcome: Equatable {
+        case unchanged
+        case front
+        /// Front, and the window passed through on the way went back to its slot.
+        case frontAfterTransit(CGWindowID)
+        /// The app is not frontmost: the window leads its app's windows and no other app's.
+        case appSlot
+    }
+
+    /// A focus change the tracker observed. The frontmost app's window becomes the
+    /// most recent one. A window of any other app was not used by the user: it takes
+    /// the place of its app's most recent window, and stays behind every window used since.
+    @discardableResult
+    func noteFocus(
+        pid: pid_t, wid: CGWindowID, isFrontmost: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> FocusOutcome {
+        guard wid != 0 else { return .unchanged }
+        guard isFrontmost else {
+            let siblings = Set(order[pid] ?? []).subtracting([wid])
+            promoteWithinApp(pid: pid, wid: wid)
+            guard let slot = globalOrder.firstIndex(where: siblings.contains) else { return .unchanged }
+            if let current = globalOrder.firstIndex(of: wid), current < slot { return .unchanged }
+            globalOrder.removeAll { $0 == wid }
+            globalOrder.insert(wid, at: slot)
+            return .appSlot
+        }
+        if globalOrder.first == wid {
+            promoteWithinApp(pid: pid, wid: wid)
+            return .unchanged
+        }
+        let passedThrough = returnPassedThroughWindow(replacedBy: wid, of: pid, now: now)
+        let previousIndex = globalOrder.firstIndex(of: wid)
+        promoteWithinApp(pid: pid, wid: wid)
+        promoteGlobally(wid)
+        transit = (pid, wid, now, previousIndex)
+        return passedThrough.map(FocusOutcome.frontAfterTransit) ?? .front
+    }
+
+    /// Puts the leading window back where it was when `wid`, a window of the same app,
+    /// replaces it within `transitWindow`. Its place among its app's windows stays.
+    @discardableResult
+    private func returnPassedThroughWindow(replacedBy wid: CGWindowID, of pid: pid_t, now: TimeInterval) -> CGWindowID? {
+        guard let transit, transit.pid == pid, transit.wid != wid,
+              now - transit.at < Self.transitWindow, globalOrder.first == transit.wid else { return nil }
+        globalOrder.removeFirst()
+        if let index = transit.previousIndex {
+            globalOrder.insert(transit.wid, at: min(index, globalOrder.count))
+        }
+        self.transit = nil
+        return transit.wid
+    }
+
+    private func promoteWithinApp(pid: pid_t, wid: CGWindowID) {
         var list = order[pid] ?? []
         list.removeAll { $0 == wid }
         list.insert(wid, at: 0)
         if list.count > perAppCap { list.removeLast(list.count - perAppCap) }
         order[pid] = list
+    }
 
+    private func promoteGlobally(_ wid: CGWindowID) {
         globalOrder.removeAll { $0 == wid }
         globalOrder.insert(wid, at: 0)
         if globalOrder.count > globalCap { globalOrder.removeLast(globalOrder.count - globalCap) }
@@ -82,12 +154,18 @@ final class WindowMRUTracker {
     /// Position of `wid` in the flat recency order; nil when it never took focus here.
     func rank(of wid: CGWindowID) -> Int? { wid == 0 ? nil : globalOrder.firstIndex(of: wid) }
 
+    /// The most recent window overall.
+    var front: CGWindowID? { globalOrder.first }
+
     /// Starting order for a tracker that has seen nothing yet: the WindowServer's
     /// stacking order, front to back. Without it every window is unranked after a
     /// launch and lists in pid order until it takes focus once.
     func seed(frontToBack windows: [(pid: pid_t, wid: CGWindowID)]) {
         guard globalOrder.isEmpty else { return }
-        for window in windows.reversed() { bump(pid: window.pid, wid: window.wid) }
+        for window in windows.reversed() {
+            promoteWithinApp(pid: window.pid, wid: window.wid)
+            promoteGlobally(window.wid)
+        }
     }
 
     /// `focusedWindowID(pid:)`, waited for at most `budget` seconds on the calling

@@ -2841,19 +2841,21 @@ final class SwitcherController: SwitcherViewDelegate {
         let catalogued = Set(cache.entries[pid]?.windows.map(\.cgWindowID) ?? [])
         let onscreen = Activator.onscreenWindowIDs(pid: pid)
         guard let top = onscreen.first(where: catalogued.contains) ?? onscreen.first else {
-            Trace.log("sync(\(source)): front=\(pid) \(name) has no window on screen, tracked=\(windowMRU.front(of: pid) ?? 0)")
+            Trace.log("sync(\(source)): front=\(pid) \(name) has no window on screen, order front=\(windowMRU.front ?? 0)")
             return
         }
-        let tracked = windowMRU.front(of: pid) ?? 0
+        let tracked = windowMRU.front ?? 0
         guard tracked != top else {
-            Trace.log("sync(\(source)): front=\(pid) \(name) wid=\(top) rank=\(traceRank(top)) agrees")
+            Trace.log("sync(\(source)): front=\(pid) \(name) wid=\(top) agrees")
             return
         }
         let focused = WindowMRUTracker.focusedWindowID(pid: pid, within: Self.currentWindowBudget)
         let current = focused != 0 ? focused : top
-        Trace.log("sync(\(source)): MISSED FOCUS front=\(pid) \(name) tracked=\(tracked) stackingTop=\(top) "
-            + "axFocused=\(focused) catalogued=\(catalogued.contains(top)) rankBefore=\(traceRank(current)) -> \(current)")
-        if current != tracked { windowMRU.bump(pid: pid, wid: current) }
+        let rankBefore = traceRank(current)
+        let outcome = windowMRU.noteFocus(pid: pid, wid: current, isFrontmost: true)
+        Trace.log("sync(\(source)): \(outcome == .unchanged ? "agrees after asking" : "MISSED FOCUS") front=\(pid) \(name) "
+            + "orderFront=\(tracked) stackingTop=\(top) axFocused=\(focused) catalogued=\(catalogued.contains(current)) "
+            + "rank \(rankBefore)->\(traceRank(current)) \(outcome)")
         // A window the catalog has no row for yet cannot be stepped from; list it for the next session.
         if !catalogued.contains(current) { cache.bumpApps(pids: [pid]) }
     }
@@ -2862,6 +2864,8 @@ final class SwitcherController: SwitcherViewDelegate {
     /// window when the tracker and the stacking order disagree. Apps answer in about
     /// 1 ms; past this the stacking order's answer is used.
     private static let currentWindowBudget: TimeInterval = 0.03
+
+    private var tracedCommits: UInt64 = 0
 
     private func traceRank(_ wid: CGWindowID) -> String {
         windowMRU.rank(of: wid).map(String.init) ?? "-"
@@ -2876,7 +2880,11 @@ final class SwitcherController: SwitcherViewDelegate {
         let pid = row.pid ?? 0
         let wid = row.cgWindowID
         Trace.log("commit(\(path)) -> \(traceRow(row))")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+        tracedCommits &+= 1
+        let serial = tracedCommits
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            // A later commit moved on already; its own check reports.
+            guard let self, serial == self.tracedCommits else { return }
             let front = NSWorkspace.shared.frontmostApplication
             let top = front.flatMap { Activator.onscreenWindowIDs(pid: $0.pid).first } ?? 0
             let landed = front?.pid == pid && (wid == 0 || top == wid)
@@ -3376,9 +3384,8 @@ final class SwitcherController: SwitcherViewDelegate {
                 // the reveal path nothing. Skipped once the session is over
                 // (`.idle`): the commit already bumped its target, and a late
                 // stale anchor must not outrank it.
-                Trace.log("prefetch landed pid=\(pid) wid=\(wid) rankBefore=\(self.traceRank(wid)) phase=\(self.phase)")
                 if wid != 0, self.phase != .idle {
-                    self.windowMRU.bump(pid: pid, wid: wid)
+                    self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: true)
                     self.recaptureLeavingWindow(wid)
                 }
                 // `.primed` only: reveal() consumes + nils this and flips to
@@ -3482,7 +3489,7 @@ final class SwitcherController: SwitcherViewDelegate {
                     // Same MRU self-heal as the primed prefetch (#85) — this
                     // branch serves gesture/scoped opens, which skip it.
                     if wid != 0, self.phase != .idle {
-                        self.windowMRU.bump(pid: pid, wid: wid)
+                        self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: true)
                         self.recaptureLeavingWindow(wid)
                     }
                     // Ahead of the window-capture guard on purpose: which display
@@ -4075,8 +4082,14 @@ final class SwitcherController: SwitcherViewDelegate {
                     self.focusSyncTokens.removeValue(forKey: pid)
                     let isFrontmost = NSWorkspace.shared.frontmostApplication?.pid == pid
                     let mayBump = FocusResolveRetry.mayBump(attempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost)
-                    Trace.log("focus pid=\(pid) wid=\(wid) rankBefore=\(self.traceRank(wid)) attempt=\(attempt) frontmost=\(isFrontmost) bump=\(mayBump)")
-                    if mayBump { self.windowMRU.bump(pid: pid, wid: wid) }
+                    // The switcher panel is no window to return to; ranking it would put it ahead of the user's own.
+                    let isOwnPanel = pid == getpid() && Int(wid) == self.panel.windowNumber
+                    let rankBefore = self.traceRank(wid)
+                    let outcome = mayBump && !isOwnPanel
+                        ? self.windowMRU.noteFocus(pid: pid, wid: wid, isFrontmost: isFrontmost) : .unchanged
+                    if !isOwnPanel, outcome != .unchanged || wid == 0 {
+                        Trace.log("focus pid=\(pid) wid=\(wid) rank \(rankBefore)->\(self.traceRank(wid)) attempt=\(attempt) frontmost=\(isFrontmost) \(outcome)")
+                    }
                     self.focusResolveRetries.removeValue(forKey: pid)?.cancel()
                     if let delay = FocusResolveRetry.delay(afterAttempt: attempt, resolved: wid != 0, isFrontmost: isFrontmost) {
                         self.scheduleFocusResolveRetry(pid: pid, attempt: attempt, delay: delay)

@@ -25,7 +25,8 @@ enum Trace {
 
     private static func write(_ date: Date, _ text: String) {
         if handle == nil { open() }
-        guard let handle, let data = "\(formatter.string(from: date)) \(text)\n".data(using: .utf8) else { return }
+        guard let handle else { return }
+        let data = Data("\(formatter.string(from: date)) \(text)\n".utf8)
         handle.write(data)
         written += UInt64(data.count)
         if written > maxBytes { rotate() }
