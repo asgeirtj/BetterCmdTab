@@ -185,7 +185,7 @@ struct WindowMRUTrackerTests {
     }
 }
 
-/// Focus the tracker observes (`noteFocus`) against windows picked in the switcher (`bump`).
+/// Focus the tracker observes (`noteFocus`, `noteChordAnchor`) against windows picked in the switcher (`bump`).
 @MainActor
 @Suite("WindowMRUTracker observed focus")
 struct WindowMRUTrackerObservedFocusTests {
@@ -340,6 +340,40 @@ struct WindowMRUTrackerObservedFocusTests {
         tracker.noteFocus(pid: 1, wid: 15, isFrontmost: true, isStandard: false, now: 100)
         #expect(tracker.noteFocus(pid: 1, wid: 10, isFrontmost: true, now: 101) == .frontAfterTransit(15))
         #expect(order(tracker, [10, 11, 15, 20]) == [10, 20, 15, 11])
+    }
+
+    @Test("a chord anchor whose focus change was missed still undoes the window passed through")
+    func anchorUndoesPassedThroughWindow() {
+        let tracker = seeded()
+        // From 20, app 1 comes forward showing 11. Its new window 12 is found at chord start only.
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
+        #expect(tracker.noteChordAnchor(pid: 1, wid: 12, isStandard: true, now: 100.7) == .frontAfterTransit(11))
+        #expect(order(tracker, [10, 11, 12, 20]) == [12, 20, 10, 11])
+    }
+
+    @Test("a chord anchor is not undone by the window that takes focus after it")
+    func anchorIsUse() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
+        tracker.noteChordAnchor(pid: 1, wid: 11, isStandard: true, now: 100.5)
+        tracker.noteFocus(pid: 1, wid: 12, isFrontmost: true, now: 101)
+        #expect(order(tracker, [10, 11, 12, 20]) == [12, 11, 20, 10])
+    }
+
+    @Test("a sheet found at chord start does not undo the window in use")
+    func anchorSheetKeepsItsWindowNext() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
+        tracker.noteChordAnchor(pid: 1, wid: 15, isStandard: false, now: 101)
+        #expect(order(tracker, [10, 11, 15, 20]) == [15, 11, 20, 10])
+    }
+
+    @Test("a chord anchor that is the window used before leaves the one glanced at next")
+    func anchorBounceBack() {
+        let tracker = seeded()
+        tracker.noteFocus(pid: 1, wid: 11, isFrontmost: true, now: 100)
+        tracker.noteChordAnchor(pid: 2, wid: 20, isStandard: true, now: 100.5)
+        #expect(order(tracker, [10, 11, 20]) == [20, 11, 10])
     }
 
     @Test("a focus change in an app that is not frontmost stays behind windows used since")

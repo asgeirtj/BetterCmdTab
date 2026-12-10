@@ -2849,14 +2849,15 @@ final class SwitcherController: SwitcherViewDelegate {
             Trace.log("sync(\(source)): front=\(pid) \(name) wid=\(top) agrees")
             return
         }
-        let focused = WindowMRUTracker.focusedWindowID(pid: pid, within: Self.currentWindowBudget)
-        let current = focused != 0 ? focused : top
+        let focused = WindowMRUTracker.focusedWindow(pid: pid, within: Self.currentWindowBudget)
+        let current = focused.wid != 0 ? focused.wid : top
         let rankBefore = traceRank(current)
-        // Nothing is undone here: the window found may be a sheet over the one the tracker has.
-        let outcome = windowMRU.noteFocus(pid: pid, wid: current, isFrontmost: true, isStandard: false)
+        // Only the app's answer names the window's kind. The stacking order's window may be
+        // a sheet over the one the tracker has, so it undoes nothing.
+        let outcome = windowMRU.noteChordAnchor(pid: pid, wid: current, isStandard: focused.wid != 0 && focused.isStandard)
         Trace.log("sync(\(source)): \(outcome == .unchanged ? "agrees after asking" : "MISSED FOCUS") front=\(pid) \(name) "
-            + "orderFront=\(tracked) stackingTop=\(top) axFocused=\(focused) catalogued=\(catalogued.contains(current)) "
-            + "rank \(rankBefore)->\(traceRank(current)) \(outcome)")
+            + "orderFront=\(tracked) stackingTop=\(top) axFocused=\(focused.wid) std=\(focused.isStandard) "
+            + "catalogued=\(catalogued.contains(current)) rank \(rankBefore)->\(traceRank(current)) \(outcome)")
         // A window the catalog has no row for yet cannot be stepped from; list it for the next session.
         if !catalogued.contains(current) { cache.bumpApps(pids: [pid]) }
     }
@@ -3377,18 +3378,19 @@ final class SwitcherController: SwitcherViewDelegate {
             let title = placement?.title ?? ""
             let target = Self.captureTarget(need, bounds: placement?.bounds, pid: pid)
             let wid = window.map { PrivateAPI.cgWindowId(of: $0) } ?? 0
+            let isStandard = placement?.isStandard ?? false
             DispatchQueue.main.async { [weak self] in
                 guard let self, gen == self.focusedWindowCaptureGen else { return }
                 // Self-heal the window MRU with the chord anchor (#85): whatever
                 // window was focused when the chord started belongs at MRU front,
                 // even if the AX focus notification that should have put it there
                 // never arrived (new window, Dock click, link-driven app switch).
-                // The wid was resolved on the same off-main pass, so this costs
-                // the reveal path nothing. Skipped once the session is over
-                // (`.idle`): the commit already bumped its target, and a late
-                // stale anchor must not outrank it.
+                // The wid and the subrole were resolved on the same off-main pass,
+                // so this costs the reveal path nothing. Skipped once the session
+                // is over (`.idle`): the commit already bumped its target, and a
+                // late stale anchor must not outrank it.
                 if wid != 0, self.phase != .idle {
-                    self.windowMRU.bump(pid: pid, wid: wid)
+                    self.windowMRU.noteChordAnchor(pid: pid, wid: wid, isStandard: isStandard)
                     self.recaptureLeavingWindow(wid)
                 }
                 // `.primed` only: reveal() consumes + nils this and flips to
@@ -3487,12 +3489,13 @@ final class SwitcherController: SwitcherViewDelegate {
                 let title = placement?.title ?? ""
                 let target = Self.captureTarget(revealNeed, bounds: placement?.bounds, pid: pid)
                 let wid = window.map { PrivateAPI.cgWindowId(of: $0) } ?? 0
+                let isStandard = placement?.isStandard ?? false
                 DispatchQueue.main.async { [weak self] in
                     guard let self, gen == self.focusedWindowCaptureGen else { return }
                     // Same MRU self-heal as the primed prefetch (#85) — this
                     // branch serves gesture/scoped opens, which skip it.
                     if wid != 0, self.phase != .idle {
-                        self.windowMRU.bump(pid: pid, wid: wid)
+                        self.windowMRU.noteChordAnchor(pid: pid, wid: wid, isStandard: isStandard)
                         self.recaptureLeavingWindow(wid)
                     }
                     // Ahead of the window-capture guard on purpose: which display

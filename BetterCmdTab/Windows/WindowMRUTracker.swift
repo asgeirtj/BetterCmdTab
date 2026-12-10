@@ -73,6 +73,23 @@ final class WindowMRUTracker {
         transit = nil
     }
 
+    /// The window found focused when a chord starts (#85). It is where the user is, the
+    /// same as a pick, so nothing undoes it. Its own focus change may never have been
+    /// observed, so it first undoes the leader that change would have undone.
+    @discardableResult
+    func noteChordAnchor(
+        pid: pid_t, wid: CGWindowID, isStandard: Bool,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> FocusOutcome {
+        guard wid != 0 else { return .unchanged }
+        let wasFront = globalOrder.first == wid
+        let isReturn = globalOrder.count > 1 && globalOrder[1] == wid
+        let passedThrough = wasFront || isReturn || !isStandard ? nil : undoPassedThroughWindow(replacedBy: pid, now: now)
+        bump(pid: pid, wid: wid)
+        if wasFront { return .unchanged }
+        return passedThrough.map(FocusOutcome.frontAfterTransit) ?? .front
+    }
+
     /// The window that leads the flat order because it took focus on its own, not
     /// because it was picked in the switcher: when it took the lead, the position it
     /// held before (nil for a window that had none), and whether it was the window
@@ -178,21 +195,19 @@ final class WindowMRUTracker {
         }
     }
 
-    /// `focusedWindowID(pid:)`, waited for at most `budget` seconds on the calling
-    /// thread. 0 when the app has not answered by then.
-    nonisolated static func focusedWindowID(pid: pid_t, within budget: TimeInterval) -> CGWindowID {
-        let result = OSAllocatedUnfairLock<CGWindowID>(initialState: 0)
+    /// `focusedWindow(pid:)`, waited for at most `budget` seconds on the calling
+    /// thread. Window 0 when the app has not answered by then.
+    nonisolated static func focusedWindow(pid: pid_t, within budget: TimeInterval) -> (wid: CGWindowID, isStandard: Bool) {
+        let result = OSAllocatedUnfairLock<(wid: CGWindowID, isStandard: Bool)>(initialState: (0, false))
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInteractive).async {
-            let wid = focusedWindowID(pid: pid)
-            result.withLock { $0 = wid }
+            let focused = focusedWindow(pid: pid)
+            result.withLock { $0 = focused }
             done.signal()
         }
         _ = done.wait(timeout: .now() + budget)
         return result.withLock { $0 }
     }
-
-    nonisolated static func focusedWindowID(pid: pid_t) -> CGWindowID { focusedWindow(pid: pid).wid }
 
     /// Resolve the pid's focused window via blocking AX queries: its CGWindowID,
     /// and whether it is a standard window (see `noteFocus`).
